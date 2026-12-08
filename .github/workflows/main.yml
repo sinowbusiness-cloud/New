@@ -26,23 +26,21 @@ jobs:
         run: |
           $User = "AdminRDP"
           $Pass = "23112010"
-          $SecPass = ConvertTo-SecureString$Pass -AsPlainText -Force
+          $SecPass = ConvertTo-SecureString $Pass -AsPlainText -Force
 
-          New-LocalUser -Name $User -Password$SecPass -AccountNeverExpires -PasswordNeverExpires
+          New-LocalUser -Name $User -Password $SecPass -AccountNeverExpires -PasswordNeverExpires
           Add-LocalGroupMember -Group "Administrators" -Member $User
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member $User
 
-          # Enable RDP & disable sleep/timeout
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0
           powercfg /change standby-timeout-ac 0
           powercfg /change monitor-timeout-ac 0
 
-          # Open RDP port in Windows Firewall
-          New-NetFirewallRule -DisplayName "Allow-RDP-3389" -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName "Allow-RDP-3389" -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -ErrorAction SilentlyContinue
 
-          "RDP_USER=$User" \vert{} Out-File -FilePath $env:GITHUB_ENV -Append
-          "RDP_PASS=$Pass" \vert{} Out-File -FilePath $env:GITHUB_ENV
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_USER=$User"
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$Pass"
 
       - name: Install & Start Tailscale
         shell: powershell
@@ -58,20 +56,22 @@ jobs:
           $IP = ""
           for ($n = 1; $n -le 12; $n++) {
               Start-Sleep -Seconds 5
-              $IP = (& $TS ip -4 2>$null | Select-Object -First 1)
-              if ($IP) { break }
+              $RawIP = & $TS ip -4 2>$null
+              if ($RawIP) {
+                  $IP = ($RawIP -split "`n")[0].Trim()
+                  if ($IP) { break }
+              }
           }
 
           if (-not $IP) {
               throw "Tailscale failed to get an IPv4 address. Check your TAILSCALE_AUTHKEY secret."
           }
 
-          "SERVER_IP=$IP" \vert{} Out-File -FilePath $env:GITHUB_ENV -Append
+          Add-Content -Path $env:GITHUB_ENV -Value "SERVER_IP=$IP"
 
       - name: Prepare Desktop Tools & Keep Alive
         shell: powershell
         run: |
-          # Create a quick helper script for all users' Desktop
           $PublicDesktop = "C:\Users\Public\Desktop"
           $HelperBat = @"
           @echo off
@@ -91,11 +91,11 @@ jobs:
           Write-Host "=============================================="
 
           $Hours = [int]"${{ github.event.inputs.session_hours }}"
-          if ($Hours -lt 1 -or $Hours -gt 5) {$Hours = 5 }
+          if ($Hours -lt 1 -or $Hours -gt 5) { $Hours = 5 }
           $EndTime = (Get-Date).AddHours($Hours)
 
           while ((Get-Date) -lt $EndTime) {
               $Remaining = [math]::Round(($EndTime - (Get-Date)).TotalMinutes)
-              Write-Host "[$(Get-Date -Format 'HH:mm')] Online | IP: $env:SERVER_IP \vert{} Time left:$Remaining mins"
+              Write-Host "[$(Get-Date -Format 'HH:mm')] Online | IP: $env:SERVER_IP | Time left: $Remaining mins"
               Start-Sleep -Seconds 600
           }
