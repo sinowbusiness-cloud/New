@@ -1,0 +1,101 @@
+name: Fresh Windows RDP Session
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_hours:
+        description: 'Session duration in hours (1 to 5)'
+        required: false
+        default: '5'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+
+jobs:
+  windows-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 330
+
+    steps:
+      - name: Setup Windows User & RDP
+        shell: powershell
+        run: |
+          $User = "AdminRDP"
+          $Pass = "23112010"
+          $SecPass = ConvertTo-SecureString$Pass -AsPlainText -Force
+
+          New-LocalUser -Name $User -Password$SecPass -AccountNeverExpires -PasswordNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $User
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $User
+
+          # Enable RDP & disable sleep/timeout
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+
+          # Open RDP port in Windows Firewall
+          New-NetFirewallRule -DisplayName "Allow-RDP-3389" -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow | Out-Null
+
+          "RDP_USER=$User" \vert{} Out-File -FilePath $env:GITHUB_ENV -Append
+          "RDP_PASS=$Pass" \vert{} Out-File -FilePath $env:GITHUB_ENV
+
+      - name: Install & Start Tailscale
+        shell: powershell
+        run: |
+          $MsiPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $MsiPath
+          Start-Process msiexec.exe -ArgumentList "/i `"$MsiPath`" /quiet /norestart" -Wait
+          Remove-Item $MsiPath -Force
+
+          $TS = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $TS up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=win-box-$env:GITHUB_RUN_NUMBER --reset
+
+          $IP = ""
+          for ($n = 1; $n -le 12; $n++) {
+              Start-Sleep -Seconds 5
+              $IP = (& $TS ip -4 2>$null | Select-Object -First 1)
+              if ($IP) { break }
+          }
+
+          if (-not $IP) {
+              throw "Tailscale failed to get an IPv4 address. Check your TAILSCALE_AUTHKEY secret."
+          }
+
+          "SERVER_IP=$IP" \vert{} Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Prepare Desktop Tools & Keep Alive
+        shell: powershell
+        run: |
+          # Create a quick helper script for all users' Desktop
+          $PublicDesktop = "C:\Users\Public\Desktop"
+          $HelperBat = @"
+          @echo off
+          title Quick Setup
+          echo Setting up environment...
+          winget install --id Google.Chrome -e --silent --accept-package-agreements --accept-source-agreements
+          echo Chrome installed!
+          pause
+          "@
+          Set-Content -Path "$PublicDesktop\Install-Chrome.bat" -Value $HelperBat -Encoding ASCII
+
+          Write-Host "=============================================="
+          Write-Host "  YOUR WINDOWS RDP IS READY"
+          Write-Host "  IP Address : $env:SERVER_IP"
+          Write-Host "  Username   : $env:RDP_USER"
+          Write-Host "  Password   : $env:RDP_PASS"
+          Write-Host "=============================================="
+
+          $Hours = [int]"${{ github.event.inputs.session_hours }}"
+          if ($Hours -lt 1 -or $Hours -gt 5) {$Hours = 5 }
+          $EndTime = (Get-Date).AddHours($Hours)
+
+          while ((Get-Date) -lt $EndTime) {
+              $Remaining = [math]::Round(($EndTime - (Get-Date)).TotalMinutes)
+              Write-Host "[$(Get-Date -Format 'HH:mm')] Online | IP: $env:SERVER_IP \vert{} Time left:$Remaining mins"
+              Start-Sleep -Seconds 600
+          }
